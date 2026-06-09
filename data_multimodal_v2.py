@@ -10,6 +10,7 @@ from PIL import Image
 import torch
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
+from torchvision.transforms import RandAugment
 from transformers import BertTokenizer
 
 
@@ -23,6 +24,17 @@ def build_text(item):
         instruction = instruction.split("以下是可以参考的分类标签为")[0].strip()
     if "请直接只输出分类标签结果" in instruction:
         instruction = instruction.replace("请直接只输出分类标签结果，不需要其他多余的话。", "")
+
+    # 清洗噪音占位符
+    import re
+    instruction = re.sub(r'<image>', '', instruction)
+    instruction = re.sub(r'<http>[^\s]*', '', instruction)
+    instruction = re.sub(r'<用户与客服的对话 START>', '', instruction)
+    instruction = re.sub(r'</用户与客服的对话>', '', instruction)
+    instruction = re.sub(r'用户:\s*', '', instruction)
+    instruction = re.sub(r'客服:\s*', '', instruction)
+    # 去掉多余空白
+    instruction = re.sub(r'\n{3,}', '\n\n', instruction).strip()
 
     text = instruction
     if inp:
@@ -50,6 +62,7 @@ class MultimodalDatasetV2(Dataset):
                 transforms.RandomCrop((224, 224)),
                 transforms.RandomHorizontalFlip(),
                 transforms.ColorJitter(0.1, 0.1),
+                RandAugment(num_ops=2, magnitude=9),
                 transforms.ToTensor(),
                 normalize,
             ])

@@ -12,7 +12,9 @@ warnings.filterwarnings("ignore")
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.optim import AdamW
+from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from sklearn.metrics import f1_score, accuracy_score, classification_report
@@ -21,6 +23,26 @@ from config_multimodal_v2 import Config
 from data_multimodal_v2 import build_dataloaders, MultimodalDatasetV2, collate_fn, build_text
 from model_multimodal_v2 import MultimodalClassifierV2, TextOnlyV2, ImageOnlyV2
 from transformers import BertTokenizer
+
+
+class FocalLoss(nn.Module):
+    """Focal Loss 解决类别不平衡"""
+    def __init__(self, weight=None, gamma=2.0, alpha=0.25, reduction='mean'):
+        super().__init__()
+        self.gamma = gamma
+        self.alpha = alpha
+        self.weight = weight
+        self.reduction = reduction
+
+    def forward(self, inputs, targets):
+        ce_loss = F.cross_entropy(inputs, targets, weight=self.weight, reduction='none')
+        pt = torch.exp(-ce_loss)
+        focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        return focal_loss
 
 
 @torch.no_grad()
@@ -91,15 +113,28 @@ def train():
         {"params": other_params, "lr": conf.learning_rate * 10},
     ], weight_decay=conf.weight_decay)
 
-    # 损失函数（加权）
+    # 损失函数（Focal Loss + Label Smoothing）
     label_weights = conf.get_label_weights().to(conf.device)
-    criterion = nn.CrossEntropyLoss(weight=label_weights)
+    criterion = FocalLoss(weight=label_weights, gamma=2.0, alpha=0.25)
+
+    # 学习率调度（warmup + cosine decay）
+    total_steps = len(train_loader) * conf.num_epochs
+    warmup_steps = int(total_steps * conf.warmup_ratio)
+
+    warmup_scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_steps)
+    cosine_scheduler = CosineAnnealingWarmRestarts(
+        optimizer, T_0=len(train_loader) * 5, T_mult=1, eta_min=1e-6
+    )
+    scheduler = SequentialLR(
+        optimizer, schedulers=[warmup_scheduler, cosine_scheduler],
+        milestones=[warmup_steps]
+    )
 
     # 训练
     print("\n开始训练...")
     best_f1 = 0.0
     no_improve = 0
-    patience = 5
+    patience = 7  # 加大耐心值
 
     for epoch in range(conf.num_epochs):
         model.train()
@@ -121,9 +156,11 @@ def train():
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad()
+            scheduler.step()
 
             total_loss += loss.item()
-            progress.set_postfix({"loss": f"{loss.item():.4f}"})
+            lr_now = optimizer.param_groups[0]['lr']
+            progress.set_postfix({"loss": f"{loss.item():.4f}", "lr": f"{lr_now:.2e}"})
 
         # 验证
         report, weighted_f1, accuracy, macro_f1 = evaluate(

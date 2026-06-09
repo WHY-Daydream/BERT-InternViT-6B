@@ -28,7 +28,7 @@ class Config:
         self.image_lr = 1e-4  # 图像编码器用稍大学习率（部分冻结）
         self.text_lr = 2e-5
         self.weight_decay = 0.01
-        self.max_text_length = 512  # BERT上限，保留完整对话
+        self.max_text_length = 768  # BERT上限，p95文本长度712
         self.image_size = 224
         self.warmup_ratio = 0.1
 

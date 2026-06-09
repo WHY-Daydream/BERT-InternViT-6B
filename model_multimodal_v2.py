@@ -26,7 +26,7 @@ class MultimodalClassifierV2(nn.Module):
         # 去掉原始分类头，保留特征提取部分
         self.image_encoder = nn.Sequential(*list(resnet.children())[:-1])
         # 冻结所有BN层（保持预训练统计量）
-        self._freeze_bn(resnet)
+        self._freeze_bn(self.image_encoder)
 
         # ===== 模态投影到统一维度 =====
         proj_dim = 512
