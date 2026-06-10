@@ -45,7 +45,7 @@ def step_train_bert_vit():
 
 
 def step_train_internvl_lora():
-    script = "InternVL/internvl_chat/shell/internvl2.5/2nd_finetune/internvl2_5_2b_mire_lora.sh"
+    script = "shell/internvl2.5/2nd_finetune/internvl2_5_2b_mire_lora.sh"
     return run_step("InternVL LoRA 训练", f"cd InternVL/internvl_chat && bash {script}")
 
 

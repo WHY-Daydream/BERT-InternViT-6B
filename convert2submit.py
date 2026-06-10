@@ -66,10 +66,14 @@ def predict_with_model(args):
 
     conf = Config()
 
-    # 加载模型
+    # 加载模型（兼容两种 checkpoint 格式）
     model = MultimodalClassifierV2(conf).to(conf.device)
     if os.path.exists(conf.model_save_path):
-        model.load_state_dict(torch.load(conf.model_save_path, map_location=conf.device))
+        ckpt = torch.load(conf.model_save_path, map_location=conf.device)
+        if "model_state" in ckpt:
+            model.load_trainable_from_state(ckpt["model_state"])
+        else:
+            model.load_state_dict(ckpt)
         print(f"模型已加载: {conf.model_save_path}")
     else:
         print(f"⚠️ 模型不存在: {conf.model_save_path}")
