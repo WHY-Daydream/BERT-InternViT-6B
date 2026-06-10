@@ -1,0 +1,16 @@
+{
+  "mire_train": {
+    "root": "/mnt/workspace/image/dataset_images",
+    "annotation": "/mnt/workspace/image/InternVL/internvl_chat/data/mire_data_train.jsonl",
+    "data_augment": false,
+    "repeat_time": 1,
+    "length": 13283
+  },
+  "mire_val": {
+    "root": "/mnt/workspace/image/dataset_images",
+    "annotation": "/mnt/workspace/image/InternVL/internvl_chat/data/mire_data_val.jsonl",
+    "data_augment": false,
+    "repeat_time": 1,
+    "length": 3321
+  }
+}
