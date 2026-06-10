@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LinearLR, SequentialLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from sklearn.metrics import f1_score, accuracy_score, classification_report
@@ -89,11 +89,8 @@ def train():
     # 模型
     print("\n构建模型...")
     model = MultimodalClassifierV2(conf).to(conf.device)
-    total = sum(p.numel() for p in model.parameters())
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"总参数: {total:,} | 可训练: {trainable:,}")
 
-    # 分层学习率
+    # 分层学习率（先创建 optimizer，因为 checkpoint 可能含 optimizer 状态）
     text_params = []
     image_params = []
     other_params = []
@@ -113,30 +110,67 @@ def train():
         {"params": other_params, "lr": conf.learning_rate * 10},
     ], weight_decay=conf.weight_decay)
 
-    # 损失函数（Focal Loss + Label Smoothing）
+    # 加载已有 checkpoint 继续训练（CPU 加载避免 OOM）
+    start_epoch = 0
+    best_f1 = 0.0
+    if os.path.exists(conf.model_save_path):
+        ckpt_size = os.path.getsize(conf.model_save_path)
+        print(f"检测到已有模型: {conf.model_save_path} ({ckpt_size/1024**2:.1f}MB)")
+        try:
+            ckpt = torch.load(conf.model_save_path, map_location="cpu", weights_only=True)
+
+            # 支持两种格式：含 optimizer 的新格式 / 纯 model state_dict（旧格式）
+            if "model_state" in ckpt:
+                # 新格式：含 optimizer + scheduler + epoch + best_f1
+                model.load_trainable_from_state(ckpt["model_state"])
+                if "optimizer_state" in ckpt:
+                    optimizer.load_state_dict(ckpt["optimizer_state"])
+                start_epoch = ckpt.get("epoch", 0)
+                best_f1 = ckpt.get("best_f1", 0.0)
+                print(f"✅ 已加载完整训练状态 (epoch={start_epoch}, best_f1={best_f1:.4f})")
+            else:
+                # 旧格式：纯 model state_dict（仅可训练参数）
+                model.load_trainable(conf.model_save_path)
+                print(f"✅ 已加载模型权重，继续训练")
+        except Exception as e:
+            print(f"  ⚠ 加载失败: {e}，从头训练")
+    else:
+        print("未找到已有模型，从头训练")
+
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"总参数: {total:,} | 可训练: {trainable:,}")
+
+    # 损失函数（Focal Loss 解决类别不平衡）
     label_weights = conf.get_label_weights().to(conf.device)
+    # 对权重做平方根缩放，避免尾部类权重过大导致 loss 震荡
+    label_weights = label_weights ** 0.5
     criterion = FocalLoss(weight=label_weights, gamma=2.0, alpha=0.25)
 
-    # 学习率调度（warmup + cosine decay）
+    # 学习率调度（warmup + 平滑余弦衰减，无重启）
     total_steps = len(train_loader) * conf.num_epochs
     warmup_steps = int(total_steps * conf.warmup_ratio)
 
     warmup_scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_steps)
-    cosine_scheduler = CosineAnnealingWarmRestarts(
-        optimizer, T_0=len(train_loader) * 5, T_mult=1, eta_min=1e-6
+    cosine_scheduler = CosineAnnealingLR(
+        optimizer, T_max=total_steps - warmup_steps, eta_min=1e-6
     )
     scheduler = SequentialLR(
         optimizer, schedulers=[warmup_scheduler, cosine_scheduler],
         milestones=[warmup_steps]
     )
 
+    # 如果加载了旧格式 checkpoint（无 scheduler 状态），跳过已完成的 warmup 步数
+    steps_to_skip = start_epoch * len(train_loader)
+    for _ in range(min(steps_to_skip, warmup_steps)):
+        scheduler.step()
+
     # 训练
-    print("\n开始训练...")
-    best_f1 = 0.0
+    print(f"\n开始训练... (从 epoch {start_epoch+1}/{conf.num_epochs} 继续)")
     no_improve = 0
     patience = 7  # 加大耐心值
 
-    for epoch in range(conf.num_epochs):
+    for epoch in range(start_epoch, conf.num_epochs):
         model.train()
         total_loss = 0.0
         epoch_start = time.time()
@@ -174,7 +208,11 @@ def train():
 
         if weighted_f1 > best_f1:
             best_f1 = weighted_f1
-            torch.save(model.state_dict(), conf.model_save_path)
+            model.save_trainable(
+                conf.model_save_path,
+                optimizer=optimizer, scheduler=scheduler,
+                epoch=epoch + 1, best_f1=best_f1,
+            )
             print(f"✅ 保存最佳模型 (F1={best_f1:.4f})")
             no_improve = 0
         else:
@@ -188,7 +226,10 @@ def train():
     # 测试集
     print("\n" + "=" * 50)
     print("测试集评估...")
-    model.load_state_dict(torch.load(conf.model_save_path, map_location=conf.device))
+    # 从 checkpoint 重新加载最佳模型
+    ckpt = torch.load(conf.model_save_path, map_location="cpu", weights_only=True)
+    model_state = ckpt["model_state"] if "model_state" in ckpt else ckpt
+    model.load_trainable_from_state(model_state)
     report, test_f1, test_acc, test_macro = evaluate(model, test_loader, conf.device, conf)
     print(f"测试 -> F1(加权): {test_f1:.4f} | F1(宏): {test_macro:.4f} | Acc: {test_acc:.4f}")
     print(f"\n报告:\n{report}")

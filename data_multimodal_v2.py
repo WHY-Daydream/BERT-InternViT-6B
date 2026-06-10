@@ -1,21 +1,36 @@
 """
 多模态数据加载器（V2版）
-同时加载文本 + 图片
+同时加载文本 + 图片，支持 OCR 文字增强
 """
 
 import json
 import random
 import os
+import re
 from PIL import Image
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from torchvision import transforms
-from torchvision.transforms import RandAugment
 from transformers import BertTokenizer
 
 
+# OCR 缓存（全局加载一次）
+_ocr_cache = None
+def _load_ocr_cache():
+    global _ocr_cache
+    if _ocr_cache is None:
+        cache_path = "/mnt/workspace/image/ocr_cache.json"
+        if os.path.exists(cache_path):
+            with open(cache_path, encoding="utf-8") as f:
+                _ocr_cache = json.load(f)
+            print(f"  OCR 缓存: {len(_ocr_cache)} 条")
+        else:
+            _ocr_cache = {}
+    return _ocr_cache
+
+
 def build_text(item):
-    """构建分类文本"""
+    """构建分类文本（含 OCR 增强）"""
     instruction = item.get("instruction", "")
     inp = item.get("input", "")
 
@@ -26,7 +41,6 @@ def build_text(item):
         instruction = instruction.replace("请直接只输出分类标签结果，不需要其他多余的话。", "")
 
     # 清洗噪音占位符
-    import re
     instruction = re.sub(r'<image>', '', instruction)
     instruction = re.sub(r'<http>[^\s]*', '', instruction)
     instruction = re.sub(r'<用户与客服的对话 START>', '', instruction)
@@ -36,14 +50,23 @@ def build_text(item):
     # 去掉多余空白
     instruction = re.sub(r'\n{3,}', '\n\n', instruction).strip()
 
-    text = instruction
+    # 拼接 OCR 文字
+    ocr_cache = _load_ocr_cache()
+    img_id = item["id"]
+    ocr_text = ocr_cache.get(img_id, "")
+    if ocr_text:
+        ocr_part = f"\n[图片文字] {ocr_text}"
+    else:
+        ocr_part = ""
+
+    text = instruction + ocr_part
     if inp:
         text += "\n" + inp
     return text
 
 
 class MultimodalDatasetV2(Dataset):
-    """图文数据集"""
+    """图文数据集（InternViT-6B: 448px 输入）"""
 
     def __init__(self, data, config, tokenizer, is_train=True):
         self.data = data
@@ -51,24 +74,23 @@ class MultimodalDatasetV2(Dataset):
         self.tokenizer = tokenizer
         self.is_train = is_train
 
-        # 图像预处理
+        # 图像预处理（InternViT 需要 448x448）
         normalize = transforms.Normalize(
             mean=[0.485, 0.456, 0.406],
             std=[0.229, 0.224, 0.225]
         )
         if is_train:
             self.transform = transforms.Compose([
-                transforms.Resize((256, 256)),
-                transforms.RandomCrop((224, 224)),
+                transforms.Resize((480, 480)),          # 先放大一点再随机裁剪
+                transforms.RandomCrop((448, 448)),
                 transforms.RandomHorizontalFlip(),
                 transforms.ColorJitter(0.1, 0.1),
-                RandAugment(num_ops=2, magnitude=9),
                 transforms.ToTensor(),
                 normalize,
             ])
         else:
             self.transform = transforms.Compose([
-                transforms.Resize((224, 224)),
+                transforms.Resize((448, 448)),
                 transforms.ToTensor(),
                 normalize,
             ])
@@ -86,19 +108,27 @@ class MultimodalDatasetV2(Dataset):
     def __len__(self):
         return len(self.valid_indices)
 
+    def get_labels(self):
+        """返回所有有效样本的标签，用于WeightedRandomSampler"""
+        labels = []
+        for idx in self.valid_indices:
+            item = self.data[idx]
+            labels.append(self.config.class_to_idx[item["output"]])
+        return labels
+
     def _load_image(self, img_name):
         img_path = os.path.join(self.config.image_dir, img_name)
         try:
             image = Image.open(img_path).convert("RGB")
             return self.transform(image)
         except:
-            return torch.zeros(3, 224, 224)
+            return torch.zeros(3, 448, 448)
 
     def __getitem__(self, idx):
         real_idx = self.valid_indices[idx]
         item = self.data[real_idx]
 
-        # 文本
+        # 文本（含 OCR）
         text = build_text(item)
         encoding = self.tokenizer(
             text,
@@ -110,7 +140,7 @@ class MultimodalDatasetV2(Dataset):
             return_tensors="pt",
         )
 
-        # 图片
+        # 图片（448x448）
         image = self._load_image(item["image"][0])
         label = self.config.class_to_idx[item["output"]]
 
@@ -158,8 +188,17 @@ def build_dataloaders(config):
     val_dataset = MultimodalDatasetV2(val_data, config, tokenizer, is_train=False)
     test_dataset = MultimodalDatasetV2(test_data, config, tokenizer, is_train=False)
 
+    # 类别平衡采样
+    train_labels = train_dataset.get_labels()
+    class_counts = torch.bincount(torch.tensor(train_labels))
+    class_weights = 1.0 / class_counts.float()
+    sample_weights = class_weights[train_labels]
+    train_sampler = WeightedRandomSampler(
+        weights=sample_weights, num_samples=len(sample_weights), replacement=True
+    )
+
     train_loader = DataLoader(
-        train_dataset, batch_size=config.batch_size, shuffle=True,
+        train_dataset, batch_size=config.batch_size, sampler=train_sampler,
         collate_fn=collate_fn, num_workers=4, pin_memory=True,
     )
     val_loader = DataLoader(

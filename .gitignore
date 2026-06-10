@@ -4,6 +4,12 @@ dataset_images/
 # 日志
 *.log
 
+# 训练 checkpoint（大型文件，不直接入 Git）
+save_models/multimodal_v2_best.pt
+
+# OCR 缓存
+ocr_cache.json
+
 # GPU训练临时文件
 gpu_utils.py
 
@@ -28,6 +34,9 @@ build/
 .venv
 venv/
 env/
+
+# AtomCode 内部文件
+.atomcode/graph.bin
 
 # 系统
 .DS_Store

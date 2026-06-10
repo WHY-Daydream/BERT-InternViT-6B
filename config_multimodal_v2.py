@@ -17,19 +17,18 @@ class Config:
         self.text_encoder_name = "hfl/chinese-macbert-base"
         self.text_encoder_path = "/mnt/workspace/.cache/modelscope/models/hfl/chinese-macbert-base"
 
-        # 图像编码器 - ResNet50 with ImageNet pretrained weights
-        import torchvision.models as models
-        self.resnet_weights = 'IMAGENET1K_V2'
+        # 图像编码器配置（InternViT-6B-448px）
+        # 权重在模型定义中通过 AutoModel.from_pretrained 加载
 
         # 训练参数
         self.num_epochs = 20
-        self.batch_size = 32  # ResNet50 比 ViT 轻量，批次可以大
+        self.batch_size = 8  # InternViT-6B 较大，batch_size 调小
         self.learning_rate = 2e-5
-        self.image_lr = 1e-4  # 图像编码器用稍大学习率（部分冻结）
+        self.image_lr = 1e-4  # 图像编码器冻结，实际不用
         self.text_lr = 2e-5
         self.weight_decay = 0.01
-        self.max_text_length = 768  # BERT上限，p95文本长度712
-        self.image_size = 224
+        self.max_text_length = 512
+        self.image_size = 448  # InternViT 使用 448px
         self.warmup_ratio = 0.1
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
